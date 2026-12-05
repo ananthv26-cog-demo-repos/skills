@@ -59,7 +59,7 @@ Pulls the plugin manifest from `.claude-plugin/marketplace.json` and registers a
 
 ## Option 4 — Setup script
 
-Universal fallback. Clones the repo locally and symlinks each skill into the agent's expected directory.
+Universal fallback. Clones the repo locally and copies each skill into the agent's expected directory.
 
 ```bash
 git clone --depth 1 https://github.com/higgsfield-ai/skills.git
@@ -67,7 +67,11 @@ cd skills
 ./setup
 ```
 
-The script auto-detects Claude Code / Cursor / Codex (override with `--host <agent>`), installs the CLI if missing, checks auth, and symlinks each skill subdirectory into place. Idempotent.
+The script auto-detects Claude Code / Cursor / Codex (override with `--host <agent>`), installs the CLI if missing, checks auth, and copies each skill subdirectory into place. Idempotent; re-run after `git pull` to update the installed copies.
+
+It never silently replaces a skill folder or link it did not create: it asks first, or skips it when not run interactively (pass `--force` to replace without asking).
+
+`./setup --link` symlinks the skills to the checkout instead, so `git pull` updates them directly. The checkout must then stay in place, in a private folder you own: `--link` refuses a checkout inside a temporary directory (such as `/tmp`), or one where the checkout or any parent folder is not owned by you (or root) or is writable by group or others. Otherwise another local user could replace the skills your agent loads.
 
 ## Verify
 

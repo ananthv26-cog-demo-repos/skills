@@ -39,10 +39,13 @@ Never use the monolithic `video_explainer` job in this skill.
 
 ## Bootstrap
 
-1. If `higgsfield` is unavailable, install it:
+1. If `higgsfield` is unavailable, ask the user, then install it with the pinned, checksum-verified installer (stop if the check fails):
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/higgsfield-ai/cli/main/install.sh | sh
+   HF_INSTALLER="$(mktemp)"
+   curl -fsSL -o "$HF_INSTALLER" https://raw.githubusercontent.com/higgsfield-ai/cli/fd21e7cb550b5835cc00c6b4abfea0c02fe77ff2/install.sh
+   echo "19e1be64213b9982e2fd97bfbd4d9c22a7c3fe2fd56f2c5b5bea5933a9009c81  $HF_INSTALLER" | shasum -a 256 -c - && sh "$HF_INSTALLER"
+   rm -f "$HF_INSTALLER"
    ```
 
 2. If `higgsfield account status` fails, ask the user to run `higgsfield auth login`, then wait.

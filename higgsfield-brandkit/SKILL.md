@@ -22,10 +22,13 @@ Build a coherent identity and its requested applications. Treat supplied brand f
    ```
 
 2. Read [prerequisites](references/prerequisites.md). Check tools before the stage that needs them. Never install system packages without the user's permission.
-3. If `higgsfield` is missing, install it only after permission:
+3. If `higgsfield` is missing, ask the user, then install it with the pinned, checksum-verified installer (stop if the check fails):
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/higgsfield-ai/cli/main/install.sh | sh
+   HF_INSTALLER="$(mktemp)"
+   curl -fsSL -o "$HF_INSTALLER" https://raw.githubusercontent.com/higgsfield-ai/cli/fd21e7cb550b5835cc00c6b4abfea0c02fe77ff2/install.sh
+   echo "19e1be64213b9982e2fd97bfbd4d9c22a7c3fe2fd56f2c5b5bea5933a9009c81  $HF_INSTALLER" | shasum -a 256 -c - && sh "$HF_INSTALLER"
+   rm -f "$HF_INSTALLER"
    ```
 
 4. If `higgsfield account status` fails with an authentication or workspace error, ask the user to run `higgsfield auth login` or select a workspace, then wait.

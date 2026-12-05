@@ -6,7 +6,7 @@ Brandkit runs in the user's local Claude Code, Codex, or compatible agent enviro
 
 | Stage | Required tools |
 |---|---|
-| State and HTML generation | Python 3 |
+| State and HTML generation | Python 3 (`defusedxml` is used for SVG parsing when installed; the stdlib parser with DTDs rejected is the fallback) |
 | Higgsfield generations | `higgsfield` CLI, authenticated workspace |
 | HTML screenshots | Node.js, `npx`, Playwright Chromium |
 | Exact 4:5 crop from a 3:4 social render | ImageMagick (`magick` or `convert`) |

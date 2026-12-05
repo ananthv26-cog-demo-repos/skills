@@ -21,10 +21,12 @@ SVG_LOGO = (
 
 class ConvertPngRejectsUntrustedFormats(unittest.TestCase):
     def assert_rejected(self, data: bytes) -> None:
-        with mock.patch.object(build_brandbook.subprocess, "run") as run:
-            with self.assertRaises(RuntimeError):
+        with mock.patch.object(build_brandbook.shutil, "which", return_value="/usr/bin/tool"), \
+                mock.patch.object(build_brandbook.subprocess, "run") as run:
+            with self.assertRaises(RuntimeError) as raised:
                 build_brandbook.convert_png(data, 100, 100, "contain")
             run.assert_not_called()
+        self.assertNotIn("unavailable", str(raised.exception))
 
     def test_padded_svg_with_image_element(self) -> None:
         self.assert_rejected(
@@ -49,7 +51,13 @@ class ConvertPngCommands(unittest.TestCase):
 
         def fake_run(command, **_kwargs):
             commands.append(command)
-            Path(command[-1].split(":", 1)[-1]).write_bytes(PNG_1X1)
+            if "--output" in command:
+                output = command[command.index("--output") + 1]
+            else:
+                source = Path(command[3].split(":", 1)[1])
+                self.assertTrue(source.is_file(), command)
+                output = command[-1].split(":", 1)[1]
+            Path(output).write_bytes(PNG_1X1)
             return subprocess.CompletedProcess(command, 0, b"")
 
         with mock.patch.object(build_brandbook.shutil, "which", return_value="/usr/bin/tool"), \
@@ -70,7 +78,8 @@ class ConvertPngCommands(unittest.TestCase):
     def test_svg_goes_through_rsvg_then_png_coder(self) -> None:
         rsvg, magick = self.capture(SVG_LOGO)
         self.assertTrue(rsvg[-1].endswith("input.svg"))
-        self.assertTrue(magick[3].startswith("png:"), magick)
+        intermediate = rsvg[rsvg.index("--output") + 1]
+        self.assertEqual(magick[3], f"png:{intermediate}")
 
 
 @unittest.skipUnless(shutil.which("magick") or shutil.which("convert"), "ImageMagick missing")

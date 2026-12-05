@@ -23,7 +23,14 @@ from urllib.parse import quote, urljoin, urlparse
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 import zipfile
 
-from brandkit import assert_public_host, normalize_hex, read_state, slug, tls_context
+from brandkit import (
+    assert_public_host,
+    normalize_hex,
+    read_state,
+    slug,
+    tls_context,
+    validate_svg,
+)
 
 
 TEMPLATE_URL = (
@@ -487,17 +494,46 @@ def asset_source(value: Any, label: str) -> str:
     return source
 
 
+def raster_coder(data: bytes) -> str | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def svg_document(data: bytes) -> str | None:
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None
+    stripped = text.lstrip()
+    if not stripped.startswith("<"):
+        return None
+    if not re.search(r"<svg\b", text, re.IGNORECASE):
+        return None
+    return text
+
+
 def convert_png(data: bytes, width: int, height: int, fit: str) -> bytes:
+    coder = raster_coder(data)
+    svg = None if coder else svg_document(data)
+    if not coder and svg is None:
+        raise RuntimeError("Brandbook assets must be PNG, JPEG, WebP, or SVG files")
+    if svg is not None:
+        validate_svg(svg)
+        coder = "png"
     binary = shutil.which("magick") or shutil.which("convert")
     if not binary:
         raise RuntimeError("ImageMagick is unavailable in the local environment")
-    suffix = ".svg" if b"<svg" in data[:1024].lower() else ".img"
     with tempfile.TemporaryDirectory(prefix="brandkit-image-") as directory:
-        source = Path(directory) / f"input{suffix}"
+        source = Path(directory) / ("input.svg" if svg is not None else f"input.{coder}")
         output = Path(directory) / "output.png"
         source.write_bytes(data)
         conversion_source = source
-        if suffix == ".svg":
+        if svg is not None:
             rsvg_convert = shutil.which("rsvg-convert")
             if not rsvg_convert:
                 raise RuntimeError(
@@ -534,14 +570,14 @@ def convert_png(data: bytes, width: int, height: int, fit: str) -> bytes:
             binary,
             "-background",
             "none",
-            str(conversion_source),
+            f"{coder}:{conversion_source}",
             "-resize",
             resize,
             "-gravity",
             "center",
             "-extent",
             f"{width}x{height}",
-            str(output),
+            f"png:{output}",
         ]
         try:
             subprocess.run(

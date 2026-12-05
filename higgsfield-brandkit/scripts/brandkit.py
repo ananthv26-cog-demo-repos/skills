@@ -10,6 +10,7 @@ geometry-preserving SVG/PNG logo exports. Files remain in the user's project.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import html
 import ipaddress
@@ -27,20 +28,75 @@ import unicodedata
 from urllib.error import HTTPError
 from urllib.parse import urljoin, urlparse
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+from xml.etree import ElementTree
+
+try:
+    from defusedxml import DefusedXmlException
+    from defusedxml.ElementTree import fromstring as defused_fromstring
+except ImportError:
+    DefusedXmlException = None
+    defused_fromstring = None
 
 
 MAX_SVG_BYTES = 256 * 1024
 MAX_SVG_ELEMENTS = 500
 MAX_REDIRECTS = 3
+REVIEW_CSP = (
+    "default-src 'none'; script-src 'none'; object-src 'none'; base-uri 'none'; "
+    "form-action 'none'; img-src data:; style-src 'unsafe-inline' https:; "
+    "font-src https: file: data:"
+)
 COMMAND_TIMEOUT_SECONDS = 60
 HEX_RE = re.compile(r"^#[0-9a-f]{6}$", re.IGNORECASE)
-SVG_ROOT_RE = re.compile(r"<svg\b([^>]*)>([\s\S]*)</svg>", re.IGNORECASE)
-VIEWBOX_RE = re.compile(
-    r"""\bviewBox\s*=\s*["']\s*
-    (-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+
-    (\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s*["']""",
-    re.IGNORECASE | re.VERBOSE,
+SVG_NS = "http://www.w3.org/2000/svg"
+XLINK_NS = "http://www.w3.org/1999/xlink"
+XML_NS = "http://www.w3.org/XML/1998/namespace"
+SVG_ALLOWED_ELEMENTS = frozenset(
+    {
+        "svg", "g", "defs", "symbol", "use", "title", "desc", "style",
+        "path", "rect", "circle", "ellipse", "line", "polyline", "polygon",
+        "text", "tspan", "linearGradient", "radialGradient", "stop", "pattern",
+        "clipPath", "mask", "marker", "filter", "feBlend", "feColorMatrix",
+        "feComposite", "feDropShadow", "feFlood", "feGaussianBlur", "feMerge",
+        "feMergeNode", "feMorphology", "feOffset",
+    }
 )
+SVG_TEXT_ELEMENTS = frozenset({"title", "desc", "style", "text", "tspan"})
+SVG_FORBIDDEN_ELEMENTS = frozenset(
+    name.lower()
+    for name in (
+        "script", "foreignObject", "iframe", "object", "embed", "image", "img",
+        "a", "animate", "animateMotion", "animateTransform", "set", "discard",
+        "handler", "listener", "feImage", "audio", "video", "canvas", "html",
+        "body", "base", "link", "meta",
+    )
+)
+SVG_ALLOWED_ATTRIBUTES = frozenset(
+    {
+        "id", "class", "style", "lang", "transform", "viewBox", "width", "height",
+        "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "ry", "fx", "fy",
+        "fr", "d", "points", "pathLength", "preserveAspectRatio", "version",
+        "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width",
+        "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
+        "stroke-dasharray", "stroke-dashoffset", "stroke-opacity", "opacity",
+        "color", "display", "visibility", "overflow", "clip-path", "clip-rule",
+        "mask", "filter", "paint-order", "vector-effect", "shape-rendering",
+        "mix-blend-mode", "isolation", "offset", "stop-color", "stop-opacity",
+        "gradientUnits", "gradientTransform", "spreadMethod", "patternUnits",
+        "patternContentUnits", "patternTransform", "clipPathUnits", "maskUnits",
+        "maskContentUnits", "filterUnits", "primitiveUnits", "markerWidth",
+        "markerHeight", "markerUnits", "refX", "refY", "orient", "marker-start",
+        "marker-mid", "marker-end", "flood-color", "flood-opacity",
+        "lighting-color", "color-interpolation", "color-interpolation-filters",
+        "in", "in2", "result", "mode", "operator", "k1", "k2", "k3", "k4",
+        "type", "values", "stdDeviation", "dx", "dy", "radius", "font-family",
+        "font-size", "font-weight", "font-style", "font-variant", "font-stretch",
+        "letter-spacing", "word-spacing", "text-anchor", "dominant-baseline",
+        "alignment-baseline", "baseline-shift", "text-decoration",
+        "writing-mode", "textLength", "lengthAdjust", "rotate", "href",
+    }
+)
+SVG_LOCAL_URL_RE = re.compile(r"url\(\s*([\"']?)#[\w.:-]+\1\s*\)", re.IGNORECASE)
 COLOR_TOKEN = r"(?:#[0-9a-f]{3,8}|rgba?\([^)]*\)|black|white)"
 PAINT_ATTRIBUTE_RE = re.compile(
     rf"""(\b(?:fill|stroke|stop-color|flood-color|lighting-color|color)\s*=\s*["'])({COLOR_TOKEN})(["'])""",
@@ -624,7 +680,7 @@ def safe_fetch_svg(url: str) -> str:
 
 def read_svg(source: str) -> str:
     stripped = source.strip()
-    if stripped.startswith("<svg"):
+    if stripped.startswith("<"):
         svg = stripped
     elif stripped.startswith("https://"):
         svg = safe_fetch_svg(stripped)
@@ -634,39 +690,145 @@ def read_svg(source: str) -> str:
         if len(data) > MAX_SVG_BYTES:
             raise RuntimeError(f"SVG exceeds {MAX_SVG_BYTES} bytes")
         svg = data.decode("utf-8")
-    validate_svg(svg)
-    return svg.strip()
+    return sanitize_svg(svg)
 
 
-def validate_svg(svg: str) -> tuple[str, str, tuple[float, float, float, float]]:
+def parse_svg_tree(svg: str) -> ElementTree.Element:
+    if DefusedXmlException is None and re.search(r"<!(?:DOCTYPE|ENTITY)", svg, re.IGNORECASE):
+        raise RuntimeError("SVG doctypes and entities are not allowed")
+    try:
+        if defused_fromstring is not None:
+            return defused_fromstring(svg, forbid_dtd=True)
+        # Without a DTD, expat cannot declare or expand entities.
+        return ElementTree.fromstring(svg)
+    except ElementTree.ParseError as error:
+        raise RuntimeError(f"SVG is not well-formed XML: {error}") from error
+    except Exception as error:
+        if DefusedXmlException is not None and isinstance(error, DefusedXmlException):
+            raise RuntimeError("SVG doctypes and entities are not allowed") from error
+        raise
+
+
+def split_name(name: str) -> tuple[str, str]:
+    if name.startswith("{"):
+        namespace, local = name[1:].split("}", 1)
+        return namespace, local
+    return "", name
+
+
+def unsafe_css(value: str) -> bool:
+    lowered = value.lower()
+    if "\\" in value or "@import" in lowered or "expression(" in lowered:
+        return True
+    if "<" in value or "javascript:" in lowered:
+        return True
+    return "url(" in SVG_LOCAL_URL_RE.sub("", lowered)
+
+
+def escape_xml(value: str, attribute: bool = False) -> str:
+    escaped = value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    if attribute:
+        escaped = escaped.replace('"', "&quot;").replace("\n", "&#10;")
+    return escaped
+
+
+def clean_attributes(element: ElementTree.Element, tag: str) -> list[tuple[str, str]]:
+    cleaned: list[tuple[str, str]] = []
+    for raw_name, raw_value in element.attrib.items():
+        namespace, name = split_name(raw_name)
+        value = raw_value.strip()
+        if name.lower().startswith("on"):
+            raise RuntimeError("SVG event handlers are not allowed")
+        if name == "href" and namespace in {"", XLINK_NS}:
+            if not re.fullmatch(r"#[\w.:-]+", value):
+                raise RuntimeError("SVG external references are not allowed")
+            cleaned.append(("href", value))
+            continue
+        if namespace == XML_NS and name == "space":
+            cleaned.append(("xml:space", value))
+            continue
+        if namespace or name not in SVG_ALLOWED_ATTRIBUTES:
+            continue
+        if unsafe_css(value):
+            raise RuntimeError("SVG external CSS resources are not allowed")
+        cleaned.append((name, value))
+    if tag == "svg":
+        cleaned = [(name, value) for name, value in cleaned if name != "version"]
+    return cleaned
+
+
+def clean_svg_tree(svg: str) -> tuple[str, str, tuple[float, float, float, float]]:
     if len(svg.encode("utf-8")) > MAX_SVG_BYTES:
         raise RuntimeError(f"SVG exceeds {MAX_SVG_BYTES} bytes")
-    if re.search(r"<!DOCTYPE|<!ENTITY", svg, re.IGNORECASE):
-        raise RuntimeError("SVG doctypes and entities are not allowed")
-    if re.search(
-        r"<(?:script|foreignObject|iframe|object|embed|image)\b",
-        svg,
-        re.IGNORECASE,
-    ):
-        raise RuntimeError("SVG active or embedded content is not allowed")
-    if re.search(r"\son[a-z]+\s*=", svg, re.IGNORECASE):
-        raise RuntimeError("SVG event handlers are not allowed")
-    if re.search(r"(?:href|xlink:href)\s*=\s*[\"'](?!#)[^\"']+", svg, re.IGNORECASE):
-        raise RuntimeError("SVG external references are not allowed")
-    if re.search(r"url\(\s*[\"']?(?:https?:|data:|file:)|@import", svg, re.IGNORECASE):
-        raise RuntimeError("SVG external CSS resources are not allowed")
-    if len(re.findall(r"<[a-z][^>]*>", svg, re.IGNORECASE)) > MAX_SVG_ELEMENTS:
-        raise RuntimeError(f"SVG exceeds {MAX_SVG_ELEMENTS} elements")
-    root = SVG_ROOT_RE.search(svg)
-    if not root:
+    root = parse_svg_tree(svg.strip())
+    namespace, tag = split_name(root.tag)
+    if tag != "svg" or namespace not in {"", SVG_NS}:
         raise RuntimeError("expected a complete <svg> document")
-    viewbox = VIEWBOX_RE.search(root.group(1))
+    count = 0
+
+    def serialize(element: ElementTree.Element) -> str:
+        nonlocal count
+        element_ns, element_tag = split_name(element.tag)
+        if element_tag.lower() in SVG_FORBIDDEN_ELEMENTS:
+            raise RuntimeError("SVG active or embedded content is not allowed")
+        if element_ns not in {"", SVG_NS} or element_tag not in SVG_ALLOWED_ELEMENTS:
+            return ""
+        count += 1
+        if count > MAX_SVG_ELEMENTS:
+            raise RuntimeError(f"SVG exceeds {MAX_SVG_ELEMENTS} elements")
+        attributes = "".join(
+            f' {name}="{escape_xml(value, attribute=True)}"'
+            for name, value in clean_attributes(element, element_tag)
+        )
+        inner = ""
+        if element_tag in SVG_TEXT_ELEMENTS and element.text:
+            if element_tag == "style" and unsafe_css(element.text):
+                raise RuntimeError("SVG external CSS resources are not allowed")
+            inner += escape_xml(element.text)
+        for child in element:
+            inner += serialize(child)
+            if element_tag in SVG_TEXT_ELEMENTS and child.tail:
+                inner += escape_xml(child.tail)
+        if not inner:
+            return f"<{element_tag}{attributes}/>"
+        return f"<{element_tag}{attributes}>{inner}</{element_tag}>"
+
+    count += 1
+    root_attributes = clean_attributes(root, "svg")
+    body = "".join(serialize(child) for child in root)
+    viewbox_text = next(
+        (value for name, value in root_attributes if name == "viewBox"), ""
+    )
+    viewbox = re.fullmatch(
+        r"\s*(-?\d+(?:\.\d+)?)[\s,]+(-?\d+(?:\.\d+)?)[\s,]+"
+        r"(\d+(?:\.\d+)?)[\s,]+(\d+(?:\.\d+)?)\s*",
+        viewbox_text,
+    )
     if not viewbox:
         raise RuntimeError("SVG must declare a numeric viewBox")
     values = tuple(float(value) for value in viewbox.groups())
     if values[2] <= 0 or values[3] <= 0 or values[2] > 10000 or values[3] > 10000:
         raise RuntimeError("SVG viewBox is invalid or too large")
-    return root.group(1), root.group(2), values
+    box = " ".join(f"{value:g}" for value in values)
+    attributes = f' xmlns="{SVG_NS}"' + "".join(
+        f' {name}="{box if name == "viewBox" else escape_xml(value, attribute=True)}"'
+        for name, value in root_attributes
+    )
+    return attributes, body, values
+
+
+def sanitize_svg(svg: str) -> str:
+    attributes, body, _ = clean_svg_tree(svg)
+    return f"<svg{attributes}>{body}</svg>"
+
+
+def validate_svg(svg: str) -> tuple[str, str, tuple[float, float, float, float]]:
+    """Parse untrusted SVG and return the allowlisted root attributes, body and viewBox.
+
+    The returned attributes and body are re-serialized from the parsed tree, so
+    they never contain markup that was not explicitly allowed.
+    """
+    return clean_svg_tree(svg)
 
 
 def color_channel(value: str) -> int:
@@ -1236,13 +1398,11 @@ def logo_markup(source: str | None) -> str:
     if not source:
         return ""
     svg = read_svg(source)
-    attributes, body, viewbox = validate_svg(svg)
-    del attributes
-    box = " ".join(f"{value:g}" for value in viewbox)
+    encoded = base64.b64encode(svg.encode("utf-8")).decode("ascii")
     return (
-        f'<svg class="logo" viewBox="{box}" aria-label="Selected logo">'
-        + body
-        + "</svg>"
+        '<img class="logo" alt="Selected logo" src="data:image/svg+xml;base64,'
+        + encoded
+        + '">'
     )
 
 
@@ -1315,6 +1475,7 @@ def build_review_html(review: dict[str, Any]) -> str:
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="{REVIEW_CSP}">
 <title>{html.escape(name)} — Brandkit draft</title>
 <style>{display_css}
 {body_css}

@@ -37,7 +37,7 @@ claude plugin marketplace add higgsfield-ai/skills
 claude plugin install higgsfield@higgsfield
 ```
 
-If the plugin install is unavailable, clone the repo anywhere and run `./setup --host claude`, which links each skill into `~/.claude/skills/<skill-name>`. Do not clone the repo into `~/.claude/skills/higgsfield`: Claude Code looks for each skill one level down and finds none there.
+If the plugin install is unavailable, clone the repo into a folder the user owns (not `/tmp` or another shared or temporary directory) and run `./setup --host claude`, which copies each skill into `~/.claude/skills/<skill-name>`. Do not clone the repo into `~/.claude/skills/higgsfield`: Claude Code looks for each skill one level down and finds none there.
 
 **Other agents** — clone into the agent's plugin directory:
 

@@ -31,6 +31,8 @@ echo
 HOST_OVERRIDE=""
 SKIP_CLI=0
 SKIP_AUTH=0
+INSTALL_MODE="copy"
+FORCE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --host)
@@ -45,6 +47,8 @@ while [ $# -gt 0 ]; do
       ;;
     --skip-cli)    SKIP_CLI=1; shift ;;
     --skip-auth)   SKIP_AUTH=1; shift ;;
+    --link)        INSTALL_MODE="link"; shift ;;
+    --force)       FORCE=1; shift ;;
     --help|-h)
       cat <<EOF
 Usage: ./setup [options]
@@ -54,9 +58,16 @@ Options:
                    (auto-detected if omitted)
   --skip-cli       Skip 'higgsfield' CLI install (assumes it's already on PATH)
   --skip-auth      Skip 'higgsfield auth login' check
+  --link           Symlink skills to this checkout instead of copying them.
+                   Refused if the checkout is in a temp directory, or it or
+                   any parent is not owned by you (or root) or is writable
+                   by group/others. The checkout must then stay in place.
+  --force          Replace existing skill links/folders that this script did
+                   not create, without asking
   --help           Show this message
 
-Idempotent: safe to run multiple times.
+By default each skill is copied into the agent's folder; re-run after
+'git pull' to update. Idempotent: safe to run multiple times.
 EOF
       exit 0
       ;;
@@ -137,6 +148,78 @@ fi
 echo
 
 # ─── Step 3: Install skills ─────────────────────────────────
+INSTALL_MARKER=".higgsfield-skills-install"
+
+confirm() {
+  [ "$FORCE" -eq 1 ] && return 0
+  if [ -t 0 ]; then
+    local reply
+    read -r -p "$1 [y/N] " reply || return 1
+    case "$reply" in y|Y|yes|YES) return 0 ;; esac
+    return 1
+  fi
+  return 1
+}
+
+canon_dir() { (cd "$1" 2>/dev/null && pwd -P); }
+
+# Refuse to link to a checkout that another user could modify or recreate.
+check_link_source_safe() {
+  local root tmp tmp_canon d uid
+  root="$(canon_dir "$SKILL_DIR")" || { err "Cannot resolve $SKILL_DIR"; return 1; }
+  for tmp in /tmp /var/tmp /dev/shm /private/tmp /private/var/tmp "${TMPDIR:-}"; do
+    [ -n "$tmp" ] && [ -d "$tmp" ] || continue
+    tmp_canon="$(canon_dir "$tmp")" || continue
+    [ "$tmp_canon" = "/" ] && continue
+    case "$root/" in
+      "$tmp_canon"/*)
+        err "Checkout $root is inside temporary directory $tmp_canon."
+        return 1
+        ;;
+    esac
+  done
+  uid="$(id -u)"
+  d="$root"
+  while :; do
+    if [ -z "$(find "$d" -maxdepth 0 \( -user "$uid" -o -user 0 \) 2>/dev/null)" ]; then
+      err "$d is not owned by you or root."
+      return 1
+    fi
+    if [ -n "$(find "$d" -maxdepth 0 \( -perm -020 -o -perm -002 \) 2>/dev/null)" ]; then
+      err "$d is writable by group or others (fix with: chmod go-w \"$d\")."
+      return 1
+    fi
+    [ "$d" = "/" ] && break
+    d="$(dirname "$d")"
+  done
+  return 0
+}
+
+copy_skill() {
+  local src="$1" dst="$2" tmp
+  tmp="$(mktemp -d "$TARGET_DIR/.${dst##*/}.XXXXXX")"
+  if ! cp -RP "$src/." "$tmp/"; then
+    rm -rf "$tmp"
+    return 1
+  fi
+  echo "$VERSION" > "$tmp/$INSTALL_MARKER"
+  rm -rf "$dst"
+  mv "$tmp" "$dst"
+}
+
+SKILL_DIR_ORIG="$SKILL_DIR"
+SKILL_DIR_REAL="$(canon_dir "$SKILL_DIR")"
+
+if [ "$INSTALL_MODE" = "link" ]; then
+  if ! check_link_source_safe; then
+    err "Refusing to symlink skills to an unsafe checkout: another user could replace the skills your agent loads."
+    info "Run without --link to copy the skills instead, or move the checkout to a private folder you own."
+    exit 1
+  fi
+  SKILL_DIR="$SKILL_DIR_REAL"
+  warn "Linking to $SKILL_DIR — keep this checkout in place; moving or deleting it breaks the skills."
+fi
+
 mkdir -p "$TARGET_DIR"
 for skill in "${SKILLS[@]}"; do
   src="$SKILL_DIR/$skill"
@@ -145,20 +228,39 @@ for skill in "${SKILLS[@]}"; do
     err "Source missing: $src"
     continue
   fi
+
   if [ -L "$dst" ]; then
-    if [ "$(readlink "$dst")" = "$src" ]; then
+    current="$(readlink "$dst")"
+    if [ "$INSTALL_MODE" = "link" ] && [ "$current" = "$src" ]; then
       ok "$skill already symlinked"
-    else
-      info "$skill: replacing stale symlink"
-      rm "$dst"
-      ln -s "$src" "$dst"
-      ok "$skill symlinked"
+      continue
     fi
+    if [ "$current" != "$SKILL_DIR_ORIG/$skill" ] && [ "$current" != "$SKILL_DIR_REAL/$skill" ]; then
+      if ! confirm "$dst is a symlink to $current. Replace it?"; then
+        warn "$dst links to $current — leaving alone (re-run interactively or with --force to replace)."
+        continue
+      fi
+    fi
+    rm "$dst"
   elif [ -e "$dst" ]; then
-    warn "$dst exists but is not a symlink to $src — leaving alone."
-  else
+    if [ ! -f "$dst/$INSTALL_MARKER" ]; then
+      if ! confirm "$dst exists and was not installed by this script. Replace it?"; then
+        warn "$dst exists — leaving alone (re-run interactively or with --force to replace)."
+        continue
+      fi
+    fi
+    if [ "$INSTALL_MODE" = "link" ]; then
+      rm -rf "$dst"
+    fi
+  fi
+
+  if [ "$INSTALL_MODE" = "link" ]; then
     ln -s "$src" "$dst"
     ok "$skill symlinked"
+  elif copy_skill "$src" "$dst"; then
+    ok "$skill installed"
+  else
+    err "$skill: copy failed"
   fi
 done
 echo

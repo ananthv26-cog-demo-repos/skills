@@ -27,10 +27,18 @@ echo
 echo "${BOLD}Higgsfield Skills setup — v$VERSION${RESET}"
 echo
 
+# ─── Pinned higgsfield CLI installer ─────────────────────────
+# install.sh from an immutable commit of higgsfield-ai/cli, plus its SHA-256.
+# To upgrade: review the new install.sh, then update both values together
+# (and every copy in the docs; CI checks they match).
+HF_CLI_INSTALLER_URL="https://raw.githubusercontent.com/higgsfield-ai/cli/fd21e7cb550b5835cc00c6b4abfea0c02fe77ff2/install.sh"
+HF_CLI_INSTALLER_SHA256="19e1be64213b9982e2fd97bfbd4d9c22a7c3fe2fd56f2c5b5bea5933a9009c81"
+
 # ─── Parse flags ────────────────────────────────────────────
 HOST_OVERRIDE=""
 SKIP_CLI=0
 SKIP_AUTH=0
+ASSUME_YES=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --host)
@@ -45,6 +53,7 @@ while [ $# -gt 0 ]; do
       ;;
     --skip-cli)    SKIP_CLI=1; shift ;;
     --skip-auth)   SKIP_AUTH=1; shift ;;
+    --yes|-y)      ASSUME_YES=1; shift ;;
     --help|-h)
       cat <<EOF
 Usage: ./setup [options]
@@ -54,6 +63,8 @@ Options:
                    (auto-detected if omitted)
   --skip-cli       Skip 'higgsfield' CLI install (assumes it's already on PATH)
   --skip-auth      Skip 'higgsfield auth login' check
+  --yes, -y        Run the pinned, checksum-verified CLI installer without
+                   asking (required when stdin is not a terminal)
   --help           Show this message
 
 Idempotent: safe to run multiple times.
@@ -61,8 +72,8 @@ EOF
       exit 0
       ;;
     *)
-      warn "Unknown flag: $1"
-      shift
+      err "Unknown flag: $1 (see ./setup --help)"
+      exit 1
       ;;
   esac
 done
@@ -102,18 +113,66 @@ ok "Target install path: $TARGET_DIR/<skill-name>"
 echo
 
 # ─── Step 1: higgsfield CLI ─────────────────────────────────
+sha256_of() {
+  if command -v sha256sum &>/dev/null; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum &>/dev/null; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    return 1
+  fi
+}
+
+install_cli() {
+  info "The higgsfield CLI is not installed. setup can install it with:"
+  info "  $HF_CLI_INSTALLER_URL"
+  info "  (expected SHA-256 $HF_CLI_INSTALLER_SHA256; may ask for sudo to write to /usr/local/bin)"
+  if [ "$ASSUME_YES" -ne 1 ]; then
+    if [ ! -t 0 ]; then
+      err "Not running interactively. Re-run with --yes to install the CLI, or --skip-cli to skip it."
+      exit 1
+    fi
+    printf '%s ' "Download, verify and run the installer now? [y/N]"
+    read -r reply
+    case "$reply" in
+      y|Y|yes|YES) ;;
+      *) err "CLI install declined. Install it yourself (see INSTALL.md) or re-run with --skip-cli."; exit 1 ;;
+    esac
+  fi
+
+  local tmp_installer actual
+  tmp_installer="$(mktemp "${TMPDIR:-/tmp}/higgsfield-install.XXXXXX")"
+  trap 'rm -f "$tmp_installer"' EXIT
+  if ! curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp_installer" "$HF_CLI_INSTALLER_URL"; then
+    err "Failed to download the higgsfield CLI installer."
+    exit 1
+  fi
+  if ! actual="$(sha256_of "$tmp_installer")"; then
+    err "sha256sum or shasum is required to verify the installer."
+    exit 1
+  fi
+  if [ "$actual" != "$HF_CLI_INSTALLER_SHA256" ]; then
+    err "Installer checksum mismatch: expected $HF_CLI_INSTALLER_SHA256, got $actual. Not running it."
+    exit 1
+  fi
+  ok "Installer checksum verified"
+  info "Installing higgsfield CLI…"
+  if sh "$tmp_installer"; then
+    ok "higgsfield CLI installed"
+  else
+    err "higgsfield CLI install failed. See INSTALL.md for the manual, checksum-verified install."
+    exit 1
+  fi
+  rm -f "$tmp_installer"
+  trap - EXIT
+}
+
 if [ "$SKIP_CLI" -eq 0 ]; then
   if command -v higgsfield &>/dev/null; then
     HF_VERSION="$(higgsfield version 2>&1 | head -1 || echo unknown)"
     ok "higgsfield CLI already installed: $HF_VERSION"
   else
-    info "Installing higgsfield CLI…"
-    if curl -fsSL https://raw.githubusercontent.com/higgsfield-ai/cli/main/install.sh | sh; then
-      ok "higgsfield CLI installed"
-    else
-      err "higgsfield CLI install failed. Try manually: curl -fsSL https://raw.githubusercontent.com/higgsfield-ai/cli/main/install.sh | sh"
-      exit 1
-    fi
+    install_cli
   fi
 else
   warn "Skipping higgsfield CLI install (--skip-cli)"

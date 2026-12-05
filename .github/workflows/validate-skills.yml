@@ -8,6 +8,8 @@ on:
       - ".codex-plugin/**"
       - ".cursor-plugin/**"
       - "VERSION"
+      - "setup"
+      - "*.md"
       - ".github/workflows/validate-skills.yml"
   push:
     branches: [main]
@@ -17,6 +19,8 @@ on:
       - ".codex-plugin/**"
       - ".cursor-plugin/**"
       - "VERSION"
+      - "setup"
+      - "*.md"
       - ".github/workflows/validate-skills.yml"
 
 jobs:
@@ -170,3 +174,33 @@ jobs:
             fi
           done
           [ "$fail" -eq 0 ] && echo "✓ no parent-dir references; skills are self-contained"
+
+      - name: Validate CLI installer is pinned and checksum-verified everywhere
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re, sys
+          setup = pathlib.Path("setup").read_text()
+          url = re.search(r'^HF_CLI_INSTALLER_URL="([^"]+)"$', setup, re.M).group(1)
+          sha = re.search(r'^HF_CLI_INSTALLER_SHA256="([0-9a-f]{64})"$', setup, re.M).group(1)
+          if not re.fullmatch(r"https://raw\.githubusercontent\.com/higgsfield-ai/cli/[0-9a-f]{40}/install\.sh", url):
+              print(f"::error file=setup::HF_CLI_INSTALLER_URL must pin a full commit SHA: {url}")
+              sys.exit(1)
+          fail = False
+          files = [pathlib.Path("setup")] + [p for p in pathlib.Path(".").rglob("*.md") if ".git" not in p.parts]
+          for path in files:
+              for n, line in enumerate(path.read_text().splitlines(), 1):
+                  for ref in re.findall(r"https://raw\.githubusercontent\.com/higgsfield-ai/cli/[^\s\"']+", line):
+                      if ref != url:
+                          print(f"::error file={path},line={n}::installer URL {ref} != pinned {url}")
+                          fail = True
+                  if re.search(r"install\.sh\S*\s*\|\s*(ba)?sh", line):
+                      print(f"::error file={path},line={n}::installer is piped into a shell without checksum verification")
+                      fail = True
+                  for h in re.findall(r'echo "([0-9a-f]{64})  \$HF_INSTALLER"', line):
+                      if h != sha:
+                          print(f"::error file={path},line={n}::installer SHA-256 {h} != pinned {sha}")
+                          fail = True
+          sys.exit(1 if fail else 0)
+          PY
+          echo "✓ CLI installer pinned to $(grep -o '[0-9a-f]\{40\}' setup | head -1) and verified everywhere"

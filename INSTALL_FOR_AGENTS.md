@@ -4,14 +4,22 @@ You are an AI coding agent. The user asked you to install Higgsfield skills. Fol
 
 ## Step 1 — Install Higgsfield CLI
 
+Ask the user before running the installer. It is pinned to a commit of `higgsfield-ai/cli` and checked against its SHA-256; if `shasum` reports a mismatch, stop and do not run it.
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/higgsfield-ai/cli/main/install.sh | sh
+HF_INSTALLER="$(mktemp)"
+curl -fsSL -o "$HF_INSTALLER" https://raw.githubusercontent.com/higgsfield-ai/cli/fd21e7cb550b5835cc00c6b4abfea0c02fe77ff2/install.sh
+echo "19e1be64213b9982e2fd97bfbd4d9c22a7c3fe2fd56f2c5b5bea5933a9009c81  $HF_INSTALLER" | shasum -a 256 -c - && sh "$HF_INSTALLER"
+rm -f "$HF_INSTALLER"
 ```
 
 The script asks for sudo password to write to `/usr/local/bin/`. If sudo isn't available, install to home:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/higgsfield-ai/cli/main/install.sh | sh -s -- --prefix=$HOME/.local
+HF_INSTALLER="$(mktemp)"
+curl -fsSL -o "$HF_INSTALLER" https://raw.githubusercontent.com/higgsfield-ai/cli/fd21e7cb550b5835cc00c6b4abfea0c02fe77ff2/install.sh
+echo "19e1be64213b9982e2fd97bfbd4d9c22a7c3fe2fd56f2c5b5bea5933a9009c81  $HF_INSTALLER" | shasum -a 256 -c - && sh "$HF_INSTALLER" --prefix=$HOME/.local
+rm -f "$HF_INSTALLER"
 ```
 
 Verify: `higgsfield version`. Expect `higgsfield v0.1.X (...) built ...`.

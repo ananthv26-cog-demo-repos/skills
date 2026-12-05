@@ -15,10 +15,13 @@ They chain: `higgsfield-soul-id` returns a Soul ID consumable by `higgsfield-gen
 
 ## Prerequisites
 
-Install Higgsfield CLI:
+Install Higgsfield CLI. The installer is pinned to a commit and checked against its SHA-256 before it runs; if the check fails, nothing is executed:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/higgsfield-ai/cli/main/install.sh | sh
+HF_INSTALLER="$(mktemp)"
+curl -fsSL -o "$HF_INSTALLER" https://raw.githubusercontent.com/higgsfield-ai/cli/fd21e7cb550b5835cc00c6b4abfea0c02fe77ff2/install.sh
+echo "19e1be64213b9982e2fd97bfbd4d9c22a7c3fe2fd56f2c5b5bea5933a9009c81  $HF_INSTALLER" | shasum -a 256 -c - && sh "$HF_INSTALLER"
+rm -f "$HF_INSTALLER"
 higgsfield auth login
 ```
 
